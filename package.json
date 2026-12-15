@@ -8,7 +8,7 @@
     ".": "./src/index.mjs"
   },
   "bin": {
-    "dxf-laser-audit": "./bin/dxf-laser-audit.mjs"
+    "dxf-laser-audit": "bin/dxf-laser-audit.js"
   },
   "files": [
     "bin",
