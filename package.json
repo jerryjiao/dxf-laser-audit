@@ -1,0 +1,47 @@
+{
+  "name": "dxf-laser-audit",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node.js CLI and library to audit 2D CAD DXF files for open laser-cut contours, duplicate double-cut segments, and $INSUNITS scaling traps.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "dxf-laser-audit": "./bin/dxf-laser-audit.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/audit.test.mjs"
+  },
+  "keywords": [
+    "dxf",
+    "dxf-viewer",
+    "laser-cutting",
+    "cnc",
+    "lightburn",
+    "cad",
+    "svg-to-dxf",
+    "dxf-to-svg",
+    "png-to-dxf",
+    "preflight"
+  ],
+  "author": "DXF Viewer Lab <support@dxfviewerlab.com> (https://dxfviewerlab.com)",
+  "license": "MIT",
+  "homepage": "https://dxfviewerlab.com",
+  "bugs": {
+    "url": "https://github.com/jerryjiao/dxf-laser-audit/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jerryjiao/dxf-laser-audit.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
