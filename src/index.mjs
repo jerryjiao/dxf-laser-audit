@@ -53,6 +53,7 @@ export function parseDxf(text) {
   let acadVersion = 'AC1015';
   let insunits = 0;
   const entities = [];
+  const unsupportedEntities = [];
   let i = 0;
 
   while (i < pairs.length) {
@@ -86,6 +87,17 @@ export function parseDxf(text) {
       const getStr = (c, fallback = '0') => props.find((p) => p[0] === c)?.[1] ?? fallback;
       const getNum = (c, fallback = 0) => Number.parseFloat(props.find((p) => p[0] === c)?.[1] ?? String(fallback)) || fallback;
       const layer = getStr(8, '0');
+      // This is a 2D centerline exporter; don't silently flatten unsupported geometry.
+      const hasNonPlanarGeometry = [30, 31, 38, 39, 210, 220].some((c) =>
+        props.some(([pc, pv]) => pc === c && Number(pv) !== 0)
+      ) || props.some(([pc, pv]) => pc === 230 && Number(pv) !== 1);
+      const hasPolylineWidth = kind === 'LWPOLYLINE' && props.some(([pc, pv]) =>
+        [40, 41, 43].includes(pc) && Number(pv) !== 0
+      );
+      if (hasNonPlanarGeometry || hasPolylineWidth) {
+        unsupportedEntities.push({kind, layer, reason: 'Non-planar geometry or polyline width'});
+        continue;
+      }
 
       if (kind === 'LINE') {
         entities.push({
@@ -128,7 +140,11 @@ export function parseDxf(text) {
         if (cur) vertices.push(cur);
         if (vertices.length >= 2) {
           entities.push({kind: 'LWPOLYLINE', layer, closed, vertices});
+        } else {
+          unsupportedEntities.push({kind, layer, reason: 'Fewer than two vertices'});
         }
+      } else {
+        unsupportedEntities.push({kind, layer, reason: 'Unsupported entity type'});
       }
       continue;
     }
@@ -174,6 +190,7 @@ export function parseDxf(text) {
     unitName,
     unitToMm,
     entities,
+    unsupportedEntities,
     boundsMm: {
       minX: Number((minX * unitToMm).toFixed(3)),
       minY: Number((minY * unitToMm).toFixed(3)),
@@ -270,6 +287,7 @@ export function auditDxfForLaser(doc, options = {}) {
   });
 
   const duplicateSegments = [...segments.values()].filter((s) => s.occurrences > 1);
+  const unsupportedEntities = getUnsupportedEntities(doc);
   return {
     acadVersion: doc.acadVersion,
     insunits: doc.insunits,
@@ -281,11 +299,27 @@ export function auditDxfForLaser(doc, options = {}) {
     estimatedCutSecondsAt15MmPerSec: Math.ceil(totalPathLengthMm / 15 + Math.max(1, closedLoops) * 0.35),
     openEndpoints,
     duplicateSegments,
-    isLaserReady: openEndpoints.length === 0 && duplicateSegments.length === 0,
+    unsupportedEntities,
+    isLaserReady: doc.entities.length > 0 && unsupportedEntities.length === 0 &&
+      openEndpoints.length === 0 && duplicateSegments.length === 0,
   };
 }
 
+function getUnsupportedEntities(doc) {
+  return [
+    ...(doc.unsupportedEntities ?? []),
+    ...doc.entities.filter((ent) => !['LINE', 'CIRCLE', 'ARC', 'LWPOLYLINE'].includes(ent.kind))
+      .map(({kind, layer}) => ({kind, layer, reason: 'Unsupported entity type'})),
+  ];
+}
+
 export function cleanDxfForLaser(doc, options = {}) {
+  const unsupported = getUnsupportedEntities(doc);
+  if (unsupported.length) {
+    throw new Error('Cannot safely clean unsupported entities: ' +
+      unsupported.map(({kind, layer, reason}) => `${kind} on ${layer} (${reason})`).join(', '));
+  }
+  if (!doc.entities.length) throw new Error('Cannot clean a drawing with no supported entities.');
   const scaleMm = options.unitOverrideToMm ?? doc.unitToMm;
   const joinEpsMm = options.gapCloseToleranceMm ?? 1.0;
   const seenSegs = new Set();
@@ -306,8 +340,17 @@ export function cleanDxfForLaser(doc, options = {}) {
         '20', String(Number((ent.center.y * scaleMm).toFixed(4))),
         '40', String(Number((ent.radius * scaleMm).toFixed(4))),
       );
-    } else if (ent.kind === 'LWPOLYLINE' && ent.closed) {
-      outLines.push('0', 'LWPOLYLINE', '8', ent.layer, '90', String(ent.vertices.length), '70', '1');
+    } else if (ent.kind === 'ARC') {
+      outLines.push(
+        '0', 'ARC', '8', ent.layer,
+        '10', String(Number((ent.center.x * scaleMm).toFixed(4))),
+        '20', String(Number((ent.center.y * scaleMm).toFixed(4))),
+        '40', String(Number((ent.radius * scaleMm).toFixed(4))),
+        '50', String(ent.startAngleDeg),
+        '51', String(ent.endAngleDeg),
+      );
+    } else if (ent.kind === 'LWPOLYLINE') {
+      outLines.push('0', 'LWPOLYLINE', '8', ent.layer, '90', String(ent.vertices.length), '70', ent.closed ? '1' : '0');
       for (const v of ent.vertices) {
         outLines.push(
           '10', String(Number((v.x * scaleMm).toFixed(4))),

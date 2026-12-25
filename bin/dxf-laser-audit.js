@@ -38,14 +38,20 @@ const doc = parseDxf(rawText);
 const report = auditDxfForLaser(doc);
 
 let repairedReport = null;
+let cleanupError = null;
 if (demoMode || cleanOut) {
-  const cleanedText = cleanDxfForLaser(doc, {gapCloseToleranceMm: gapMm});
-  if (cleanOut) writeFileSync(cleanOut, cleanedText, 'utf8');
-  repairedReport = auditDxfForLaser(parseDxf(cleanedText));
+  try {
+    const cleanedText = cleanDxfForLaser(doc, {gapCloseToleranceMm: gapMm});
+    repairedReport = auditDxfForLaser(parseDxf(cleanedText));
+    if (cleanOut) writeFileSync(cleanOut, cleanedText, 'utf8');
+  } catch (error) {
+    cleanupError = error.message;
+    repairedReport = null;
+  }
 }
 
 if (jsonMode) {
-  process.stdout.write(JSON.stringify({source: demoMode ? 'built-in-demo' : positional[0], report, repairedReport}, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({source: demoMode ? 'built-in-demo' : positional[0], report, repairedReport, ...(cleanupError ? {cleanupError} : {})}, null, 2) + '\n');
 } else {
   process.stdout.write(`DXF Laser Preflight (${demoMode ? 'built-in demo' : positional[0]})\n`);
   process.stdout.write(`  Version / Units : ${report.acadVersion} · $INSUNITS=${report.insunits} (${report.unitName})\n`);
@@ -54,6 +60,10 @@ if (jsonMode) {
   process.stdout.write(`  Duplicate Lines : ${report.duplicateSegments.length}\n`);
   process.stdout.write(`  Est. Cut @15mm/s: ${report.estimatedCutSecondsAt15MmPerSec} s (${report.totalPathLengthMm} mm)\n`);
   process.stdout.write(`  Status          : ${report.isLaserReady ? 'LASER READY' : 'PREFLIGHT DEFECTS DETECTED'}\n`);
+  if (report.unsupportedEntities.length) {
+    process.stdout.write(`  Unsupported     : ${report.unsupportedEntities.map((e) => e.kind).join(', ')}\n`);
+  }
+  if (cleanupError) process.stderr.write(`Cleanup refused: ${cleanupError}\n`);
   if (repairedReport) {
     process.stdout.write(
       `  After Cleanup   : ${repairedReport.openEndpoints.length} open endpoints, ${repairedReport.duplicateSegments.length} duplicate lines (${repairedReport.isLaserReady ? 'LASER READY' : 'CHECK'})\n`,
@@ -61,4 +71,4 @@ if (jsonMode) {
   }
 }
 
-process.exit(report.isLaserReady || Boolean(repairedReport?.isLaserReady) ? 0 : 2);
+process.exit(!cleanupError && (demoMode || cleanOut ? repairedReport?.isLaserReady : report.isLaserReady) ? 0 : 2);
