@@ -1,6 +1,6 @@
 {
   "name": "dxf-laser-audit",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-dependency Node.js CLI and library to audit 2D CAD DXF files for open laser-cut contours, duplicate double-cut segments, and $INSUNITS scaling traps.",
   "type": "module",
   "main": "./src/index.mjs",

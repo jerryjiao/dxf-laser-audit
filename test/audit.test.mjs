@@ -124,3 +124,144 @@ test('built-in demo still succeeds through command-line entry point', () => {
   assert.equal(report.isLaserReady, false);
   assert.equal(repairedReport.isLaserReady, true);
 });
+
+function polyline(vertices, closed = true, layer = 'CUT') {
+  return ['0', 'LWPOLYLINE', '8', layer, '90', String(vertices.length), '70', closed ? '1' : '0',
+    ...vertices.flatMap(([x, y, bulge = 0]) => ['10', String(x), '20', String(y), '42', String(bulge)])];
+}
+function circularArc(cx, cy, radius, start, end, layer = 'CUT') {
+  return ['0', 'ARC', '8', layer, '10', String(cx), '20', String(cy), '40', String(radius),
+    '50', String(start), '51', String(end)];
+}
+function line(x1, y1, x2, y2) {
+  return ['0', 'LINE', '8', 'CUT', '10', String(x1), '20', String(y1), '11', String(x2), '21', String(y2)];
+}
+for (const bulge of [1, -1]) {
+  test(`closed D last-vertex bulge ${bulge}: real bounds, length, no duplicate, CLI cleanup`, () => {
+    const source = drawing([polyline([[0, 0, 0], [20, 0, bulge]])]);
+    const doc = parseDxf(source);
+    const expected = {minX: 0, minY: bulge < 0 ? -10 : 0, maxX: 20, maxY: bulge > 0 ? 10 : 0, width: 20, height: 10};
+    assert.deepEqual(doc.boundsMm, expected);
+    function check(report) {
+      assert.deepEqual(report.boundsMm, expected);
+      assert.equal(report.totalPathLengthMm, 51.42);
+      assert.equal(report.openEndpoints.length, 0);
+      assert.equal(report.duplicateSegments.length, 0);
+      assert.equal(report.isLaserReady, true);
+    }
+    check(auditDxfForLaser(doc));
+    withFiles(source, (input, output) => {
+      const r = spawnSync(process.execPath, [cli, input, '--json', '--clean', output], {encoding: 'utf8'});
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      const result = JSON.parse(r.stdout);
+      check(result.report);
+      check(result.repairedReport);
+      assert.deepEqual(parseDxf(readFileSync(output, 'utf8')).entities, doc.entities);
+    });
+  });
+}
+test('split baseline has same D bounds and length; unused open last bulge is ignored', () => {
+  const split = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0], [10, 0], [20, 0, 1]])])));
+  assert.equal(split.boundsMm.height, 10);
+  assert.equal(split.totalPathLengthMm, 51.42);
+  assert.equal(split.isLaserReady, true);
+  const open = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0], [20, 0, 1]], false)])));
+  assert.equal(open.boundsMm.height, 0);
+  assert.equal(open.totalPathLengthMm, 20);
+  assert.equal(open.openEndpoints.length, 2);
+  assert.equal(open.isLaserReady, false);
+});
+test('opposite semicircles form a circle and do not count as duplicate', () => {
+  const report = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0, 1], [20, 0, 1]])])));
+  assert.equal(report.boundsMm.height, 20);
+  assert.equal(report.totalPathLengthMm, 62.83);
+  assert.equal(report.duplicateSegments.length, 0);
+  assert.equal(report.isLaserReady, true);
+});
+test('true duplicated chord or reversed arc still fails, and curved duplicates report true length', () => {
+  for (const [b1, b2, length] of [[0, 0, 20], [-1, 1, 31.416], [0.5, -0.5, 23.182]]) {
+    const doc = parseDxf(drawing([polyline([[0, 0, b1], [20, 0, b2]])]));
+    const report = auditDxfForLaser(doc);
+    assert.equal(report.duplicateSegments.length, 1);
+    assert.equal(report.duplicateSegments[0].occurrences, 2);
+    assert.equal(report.duplicateSegments[0].lengthMm, length);
+    assert.equal(report.isLaserReady, false);
+    assert.equal(auditDxfForLaser(parseDxf(cleanDxfForLaser(doc))).isLaserReady, false);
+  }
+});
+test('standalone arc and equivalent bulge share bounds and duplicate identity, including wraparound', () => {
+  const upper = circularArc(10, 0, 10, 0, 180);
+  const baseline = line(0, 0, 20, 0);
+  const equivalent = auditDxfForLaser(parseDxf(drawing([upper, baseline])));
+  assert.deepEqual(equivalent.boundsMm, {minX: 0, minY: 0, maxX: 20, maxY: 10, width: 20, height: 10});
+  assert.equal(equivalent.totalPathLengthMm, 51.42);
+  assert.equal(equivalent.isLaserReady, true);
+  const quarter = auditDxfForLaser(parseDxf(drawing([circularArc(0, 0, 10, 270, 0)])));
+  assert.deepEqual(quarter.boundsMm, {minX: 0, minY: -10, maxX: 10, maxY: 0, width: 10, height: 10});
+  assert.equal(quarter.totalPathLengthMm, 15.71);
+  const double = auditDxfForLaser(parseDxf(drawing([upper, polyline([[0, 0, -1], [20, 0]], false)])));
+  assert.equal(double.duplicateSegments.length, 1);
+  assert.equal(double.duplicateSegments[0].lengthMm, 31.416);
+  const otherSide = auditDxfForLaser(parseDxf(drawing([upper, circularArc(10, 0, 10, 180, 360)])));
+  assert.equal(otherSide.duplicateSegments.length, 0);
+  assert.equal(otherSide.isLaserReady, true);
+});
+test('major and minor bulges differ; cardinal bounds and length respect sweep direction', () => {
+  const major = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0, 2], [20, 0]], false)])));
+  assert.deepEqual(major.boundsMm, {minX: -2.5, minY: -20, maxX: 22.5, maxY: 0, width: 25, height: 20});
+  assert.equal(major.totalPathLengthMm, 55.36);
+  const minor = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0, 0.5], [20, 0]], false)])));
+  assert.equal(minor.boundsMm.height, 5);
+  assert.equal(minor.totalPathLengthMm, 23.18);
+  const both = auditDxfForLaser(parseDxf(drawing([polyline([[0, 0, 2], [20, 0, -0.5]])])));
+  assert.equal(both.duplicateSegments.length, 0);
+  assert.equal(both.isLaserReady, true);
+});
+test('arc bounds and path agree for inches-to-mm cleanup and unit override', () => {
+  const doc = parseDxf(drawing([polyline([[0, 0], [2, 0, -1]])], 1));
+  const before = auditDxfForLaser(doc);
+  assert.equal(before.boundsMm.width, 50.8);
+  assert.equal(before.boundsMm.height, 25.4);
+  assert.equal(before.totalPathLengthMm, 130.6);
+  const after = auditDxfForLaser(parseDxf(cleanDxfForLaser(doc)));
+  assert.deepEqual(after.boundsMm, before.boundsMm);
+  assert.equal(after.totalPathLengthMm, before.totalPathLengthMm);
+  const override = auditDxfForLaser(doc, {unitOverrideToMm: 1});
+  assert.equal(override.boundsMm.width, 2);
+  assert.equal(override.boundsMm.height, 1);
+  assert.equal(override.totalPathLengthMm, 5.14);
+});
+test('diagonal quarter-circle bulge matches ARC, including reverse direction and true bounds', () => {
+  const q = Math.tan(Math.PI / 8);
+  const p = polyline([[10, 0, q], [0, 10]], false);
+  const reverse = polyline([[0, 10, -q], [10, 0]], false);
+  const standalone = circularArc(0, 0, 10, 0, 90);
+  for (const fixture of [p, reverse, standalone]) {
+    const report = auditDxfForLaser(parseDxf(drawing([fixture])));
+    assert.deepEqual(report.boundsMm, {minX: 0, minY: 0, maxX: 10, maxY: 10, width: 10, height: 10});
+    assert.equal(report.totalPathLengthMm, 15.71);
+    assert.equal(report.openEndpoints.length, 2);
+  }
+  const duplicate = auditDxfForLaser(parseDxf(drawing([p, reverse, standalone])));
+  assert.equal(duplicate.duplicateSegments.length, 1);
+  assert.equal(duplicate.duplicateSegments[0].occurrences, 3);
+  assert.equal(duplicate.duplicateSegments[0].lengthMm, 15.708);
+  const layers = auditDxfForLaser(parseDxf(drawing([standalone, circularArc(0, 0, 10, 0, 90, 'OTHER')])));
+  assert.equal(layers.duplicateSegments.length, 0);
+});
+test('invalid curved geometry fails closed rather than silently replacing a curve with a chord', () => {
+  for (const fixture of [polyline([[0, 0, 1], [0, 0]]), circularArc(0, 0, 0, 0, 90)]) {
+    const source = drawing([fixture]);
+    const doc = parseDxf(source);
+    const report = auditDxfForLaser(doc);
+    assert.equal(report.isLaserReady, false);
+    assert.match(report.unsupportedEntities[0].reason, /Invalid arc geometry/);
+    assert.throws(() => cleanDxfForLaser(doc), /Invalid arc geometry/);
+    withFiles(source, (input, output) => {
+      const r = spawnSync(process.execPath, [cli, input, '--json', '--clean', output], {encoding: 'utf8'});
+      assert.equal(r.status, 2);
+      assert.equal(existsSync(output), false);
+      assert.match(JSON.parse(r.stdout).cleanupError, /Invalid arc geometry/);
+    });
+  }
+});

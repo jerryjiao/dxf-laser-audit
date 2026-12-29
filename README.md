@@ -24,6 +24,8 @@ Audit a local ASCII `.dxf` file and write a deduplicated, gap-welded millimeter 
 npx dxf-laser-audit bracket.dxf --clean bracket-cleaned.dxf --gap-mm 1.0
 ```
 
+The audit uses circular sweep geometry for planar ARC entities and LWPOLYLINE bulge segments, including the closing edge of closed polylines. Bounds include only extrema on the actual arc; estimated cut length uses the arc length rather than the chord. Same-layer, coincident whole arc segments (including reverse traversal) are reported as duplicates, distinct from a straight chord or an opposite-side arc. Partial overlaps are not detected. Curved duplicates are reported, not automatically removed.
+
 Cleanup preserves planar ARC entities (including angular sweep) and open/closed LWPOLYLINE entities (including bulges); only LINE chains are deduplicated and gap-welded. Unresolved open contours remain open and the command exits 2, even if an inspected output file was written. Unsupported entities (e.g. ELLIPSE, SPLINE, INSERT, legacy POLYLINE, non-planar geometry or nonzero polyline width) are reported and cleanup is refused without writing an output file. Empty drawings are not ready. The exporter normalizes supported 2D centerlines to millimeters; it is not a lossless general-purpose DXF editor. Keep the original and inspect the result before manufacturing.
 
 Emit machine-readable JSON for CI or CAM preflight hooks:

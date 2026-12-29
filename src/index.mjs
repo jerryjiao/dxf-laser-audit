@@ -153,37 +153,6 @@ export function parseDxf(text) {
 
   const unitToMm = UNIT_TO_MM[insunits] ?? 1;
   const unitName = UNIT_NAMES[insunits] ?? 'Unitless';
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-
-  const visitPt = (x, y) => {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  };
-
-  for (const ent of entities) {
-    if (ent.kind === 'LINE') {
-      visitPt(ent.start.x, ent.start.y);
-      visitPt(ent.end.x, ent.end.y);
-    } else if (ent.kind === 'CIRCLE' || ent.kind === 'ARC') {
-      visitPt(ent.center.x - ent.radius, ent.center.y - ent.radius);
-      visitPt(ent.center.x + ent.radius, ent.center.y + ent.radius);
-    } else if (ent.kind === 'LWPOLYLINE') {
-      for (const v of ent.vertices) visitPt(v.x, v.y);
-    }
-  }
-
-  if (!Number.isFinite(minX)) {
-    minX = 0;
-    minY = 0;
-    maxX = 0;
-    maxY = 0;
-  }
-
   return {
     acadVersion,
     insunits,
@@ -191,14 +160,108 @@ export function parseDxf(text) {
     unitToMm,
     entities,
     unsupportedEntities,
-    boundsMm: {
-      minX: Number((minX * unitToMm).toFixed(3)),
-      minY: Number((minY * unitToMm).toFixed(3)),
-      maxX: Number((maxX * unitToMm).toFixed(3)),
-      maxY: Number((maxY * unitToMm).toFixed(3)),
-      width: Number(((maxX - minX) * unitToMm).toFixed(3)),
-      height: Number(((maxY - minY) * unitToMm).toFixed(3)),
-    },
+    boundsMm: geometryBounds(entities, unitToMm),
+  };
+}
+
+const TAU = 2 * Math.PI;
+const wrapAngle = (angle) => ((angle % TAU) + TAU) % TAU;
+
+function arcPoint(center, radius, angle) {
+  return {x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle)};
+}
+
+function entityArc(ent) {
+  const {center, radius, startAngleDeg, endAngleDeg} = ent;
+  if (![center.x, center.y, radius, startAngleDeg, endAngleDeg].every(Number.isFinite) || radius <= 0) return null;
+  const startAngle = wrapAngle(startAngleDeg * Math.PI / 180);
+  const sweep = wrapAngle((endAngleDeg - startAngleDeg) * Math.PI / 180) || TAU;
+  return {
+    center, radius, startAngle, sweep,
+    start: arcPoint(center, radius, startAngle),
+    end: arcPoint(center, radius, startAngle + sweep),
+    mid: arcPoint(center, radius, startAngle + sweep / 2),
+    length: radius * sweep,
+  };
+}
+
+// DXF bulge belongs to the start vertex, including the last-to-first edge
+// of a closed polyline. Its sign determines the directed sweep.
+function bulgeArc(a, b) {
+  const bulge = a.bulge ?? 0;
+  if (bulge === 0) return null;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const chord = Math.hypot(dx, dy);
+  if (!Number.isFinite(bulge) || !Number.isFinite(chord) || chord === 0) return null;
+  const mx = a.x + dx / 2;
+  const my = a.y + dy / 2;
+  const offset = (chord / 4) * (1 / bulge - bulge);
+  const center = {x: mx - dy / chord * offset, y: my + dx / chord * offset};
+  const radius = (chord / 4) * (Math.abs(bulge) + 1 / Math.abs(bulge));
+  const sweep = 4 * Math.atan(bulge);
+  if (![center.x, center.y, radius, sweep, radius * sweep].every(Number.isFinite)) return null;
+  return {
+    center, radius, sweep, startAngle: Math.atan2(a.y - center.y, a.x - center.x),
+    start: a, end: b,
+    // Exact arc midpoint from the sagitta avoids subtracting large radii.
+    mid: {x: mx + dy * bulge / 2, y: my - dx * bulge / 2},
+    length: radius * Math.abs(sweep),
+  };
+}
+
+function polylineEdges(ent) {
+  const count = ent.closed ? ent.vertices.length : ent.vertices.length - 1;
+  return Array.from({length: count}, (_, i) => [ent.vertices[i], ent.vertices[(i + 1) % ent.vertices.length]]);
+}
+
+function geometryBounds(entities, scaleMm) {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  const visitPt = (x, y) => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+  const visitArc = (arc) => {
+    visitPt(arc.start.x, arc.start.y);
+    visitPt(arc.end.x, arc.end.y);
+    visitPt(arc.mid.x, arc.mid.y);
+    // Only extrema lying on the actual directed arc contribute to bounds.
+    for (const angle of [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2]) {
+      const distance = arc.sweep >= 0 ? wrapAngle(angle - arc.startAngle) : wrapAngle(arc.startAngle - angle);
+      if (distance <= Math.abs(arc.sweep) + 1e-12) {
+        const point = arcPoint(arc.center, arc.radius, angle);
+        visitPt(point.x, point.y);
+      }
+    }
+  };
+  for (const ent of entities) {
+    if (ent.kind === 'LINE') {
+      visitPt(ent.start.x, ent.start.y);
+      visitPt(ent.end.x, ent.end.y);
+    } else if (ent.kind === 'CIRCLE') {
+      visitPt(ent.center.x - ent.radius, ent.center.y - ent.radius);
+      visitPt(ent.center.x + ent.radius, ent.center.y + ent.radius);
+    } else if (ent.kind === 'ARC') {
+      const curve = entityArc(ent);
+      if (curve) visitArc(curve);
+    } else if (ent.kind === 'LWPOLYLINE') {
+      for (const v of ent.vertices) visitPt(v.x, v.y);
+      for (const [a, b] of polylineEdges(ent)) {
+        const curve = bulgeArc(a, b);
+        if (curve) visitArc(curve);
+      }
+    }
+  }
+  if (!Number.isFinite(minX)) minX = minY = maxX = maxY = 0;
+  const mm = (value) => Number((value * scaleMm).toFixed(3)) || 0;
+  return {
+    minX: mm(minX), minY: mm(minY), maxX: mm(maxX), maxY: mm(maxY),
+    width: mm(maxX - minX), height: mm(maxY - minY),
   };
 }
 
@@ -227,10 +290,13 @@ export function auditDxfForLaser(doc, options = {}) {
     else vertexDeg.set(key, {pointMm: {x: Number((pt.x * scaleMm).toFixed(3)), y: Number((pt.y * scaleMm).toFixed(3))}, layer, degree: 1});
   };
 
-  const trackSeg = (a, b, layer) => {
-    const lenMm = Math.hypot(b.x - a.x, b.y - a.y) * scaleMm;
+  const trackSeg = (a, b, layer, curve = null) => {
+    const lenMm = (curve ? curve.length : Math.hypot(b.x - a.x, b.y - a.y)) * scaleMm;
     if (lenMm < 0.001) return false;
-    const key = `${layer}::${segKey(a, b, scaleMm, epsMm)}`;
+    // The ordered-independent endpoints and arc midpoint identify an arc
+    // even when reversed, without mistaking the chord or opposite arc for it.
+    const shape = curve ? `arc:${quantKey(curve.mid, scaleMm, epsMm)}` : 'line';
+    const key = `${layer}::${shape}::${segKey(a, b, scaleMm, epsMm)}`;
     const prev = segments.get(key);
     if (prev) {
       prev.occurrences += 1;
@@ -253,17 +319,18 @@ export function auditDxfForLaser(doc, options = {}) {
         bump(ent.end, ent.layer);
       }
     } else if (ent.kind === 'ARC') {
-      let sweep = ent.endAngleDeg - ent.startAngleDeg;
-      while (sweep <= 0) sweep += 360;
-      totalPathLengthMm += ((sweep * Math.PI) / 180) * ent.radius * scaleMm;
-      const sRad = (ent.startAngleDeg * Math.PI) / 180;
-      const eRad = (ent.endAngleDeg * Math.PI) / 180;
-      bump({x: ent.center.x + ent.radius * Math.cos(sRad), y: ent.center.y + ent.radius * Math.sin(sRad)}, ent.layer);
-      bump({x: ent.center.x + ent.radius * Math.cos(eRad), y: ent.center.y + ent.radius * Math.sin(eRad)}, ent.layer);
+      const curve = entityArc(ent);
+      if (!curve) continue;
+      const isDup = trackSeg(curve.start, curve.end, ent.layer, curve);
+      if (!isDup) {
+        bump(curve.start, ent.layer);
+        bump(curve.end, ent.layer);
+      }
     } else if (ent.kind === 'LWPOLYLINE') {
-      const count = ent.closed ? ent.vertices.length : ent.vertices.length - 1;
-      for (let i = 0; i < count; i += 1) {
-        trackSeg(ent.vertices[i], ent.vertices[(i + 1) % ent.vertices.length], ent.layer);
+      for (const [a, b] of polylineEdges(ent)) {
+        const curve = bulgeArc(a, b);
+        if (a.bulge && !curve) continue;
+        trackSeg(a, b, ent.layer, curve);
       }
       if (ent.closed) closedLoops += 1;
       else {
@@ -292,7 +359,7 @@ export function auditDxfForLaser(doc, options = {}) {
     acadVersion: doc.acadVersion,
     insunits: doc.insunits,
     unitName: doc.unitName,
-    boundsMm: doc.boundsMm,
+    boundsMm: options.unitOverrideToMm == null ? doc.boundsMm : geometryBounds(doc.entities, scaleMm),
     totalEntities: doc.entities.length,
     closedLoops,
     totalPathLengthMm: Number(totalPathLengthMm.toFixed(2)),
@@ -308,6 +375,9 @@ export function auditDxfForLaser(doc, options = {}) {
 function getUnsupportedEntities(doc) {
   return [
     ...(doc.unsupportedEntities ?? []),
+    ...doc.entities.filter((ent) => (ent.kind === 'ARC' && !entityArc(ent)) ||
+      (ent.kind === 'LWPOLYLINE' && polylineEdges(ent).some(([a, b]) => a.bulge && !bulgeArc(a, b))))
+      .map(({kind, layer}) => ({kind, layer, reason: 'Invalid arc geometry'})),
     ...doc.entities.filter((ent) => !['LINE', 'CIRCLE', 'ARC', 'LWPOLYLINE'].includes(ent.kind))
       .map(({kind, layer}) => ({kind, layer, reason: 'Unsupported entity type'})),
   ];
